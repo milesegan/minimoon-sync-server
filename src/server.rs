@@ -184,11 +184,7 @@ pub async fn run_server(
         return Ok(());
     }
 
-    let cors = CorsLayer::new()
-        .allow_methods([Method::GET])
-        .allow_origin(Any);
-
-    let app = build_router(config.clone()).layer(cors);
+    let app = build_app(config.clone());
 
     let advertised_ip = match network::preferred_bind_ip() {
         Ok(ip) => ip,
@@ -247,7 +243,7 @@ pub async fn run_server(
         let _ = tx.send(Ok(advertised_addr));
     }
 
-    let serve_result = axum::serve(listener, app.layer(TraceLayer::new_for_http()))
+    let serve_result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal(shutdown, advertiser.handle()))
         .await;
     advertiser.stop().await;
@@ -311,6 +307,17 @@ async fn download_file_query_handler(
             StatusCode::NOT_FOUND.into_response()
         }
     }
+}
+
+/// The router with the layers every transport serves it with.
+pub(crate) fn build_app(config: ServerConfig) -> Router {
+    let cors = CorsLayer::new()
+        .allow_methods([Method::GET])
+        .allow_origin(Any);
+
+    build_router(config)
+        .layer(cors)
+        .layer(TraceLayer::new_for_http())
 }
 
 pub fn build_router(config: ServerConfig) -> Router {
