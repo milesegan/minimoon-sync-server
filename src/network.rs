@@ -111,8 +111,7 @@ unsafe fn collect_preferred_private_ipv4(
     Ok(candidates.first().map(|(_, ip)| *ip))
 }
 
-#[cfg(unix)]
-fn is_excluded_interface(name: &str) -> bool {
+pub(crate) fn is_excluded_interface(name: &str) -> bool {
     let lowered = name.to_ascii_lowercase();
     [
         "lo", "utun", "tun", "tap", "ppp", "ipsec", "bridge", "awdl", "llw", "docker", "veth",
@@ -137,7 +136,7 @@ fn candidate_priority(name: &str) -> i32 {
     }
 }
 
-fn is_usable_private_ipv4(ip: Ipv4Addr) -> bool {
+pub(crate) fn is_usable_private_ipv4(ip: Ipv4Addr) -> bool {
     ip.is_private()
         && !ip.is_loopback()
         && !ip.is_link_local()

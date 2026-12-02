@@ -88,6 +88,14 @@ impl ServerConfig {
 }
 
 fn start_bonjour_advertiser(config: &ServerConfig, port: u16) -> Option<Advertiser> {
+    start_bonjour_advertiser_with(config, port, Advertiser::new)
+}
+
+fn start_bonjour_advertiser_with(
+    config: &ServerConfig,
+    port: u16,
+    create_advertiser: impl FnOnce() -> Result<Advertiser>,
+) -> Option<Advertiser> {
     if !config.advertise {
         return None;
     }
@@ -106,7 +114,7 @@ fn start_bonjour_advertiser(config: &ServerConfig, port: u16) -> Option<Advertis
         port,
     };
 
-    let mut advertiser = match Advertiser::new() {
+    let mut advertiser = match create_advertiser() {
         Ok(advertiser) => advertiser,
         Err(error) => {
             tracing::warn!("Bonjour advertisement unavailable: {error:#}");
@@ -126,6 +134,37 @@ async fn stop_advertiser(advertiser: Arc<Mutex<Option<Advertiser>>>) {
     let taken = advertiser.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(advertiser) = taken {
         let _ = tokio::task::spawn_blocking(move || drop(advertiser)).await;
+    }
+}
+
+/// Ensures an abandoned or cancelled `run_server` task offloads Bonjour teardown to the
+/// blocking pool instead of stalling a Tokio worker thread.
+struct AdvertiserSlot(Arc<Mutex<Option<Advertiser>>>);
+
+impl AdvertiserSlot {
+    fn new(advertiser: Option<Advertiser>) -> Self {
+        Self(Arc::new(Mutex::new(advertiser)))
+    }
+
+    fn handle(&self) -> Arc<Mutex<Option<Advertiser>>> {
+        self.0.clone()
+    }
+
+    async fn stop(&self) {
+        stop_advertiser(self.0.clone()).await;
+    }
+}
+
+impl Drop for AdvertiserSlot {
+    fn drop(&mut self) {
+        let taken = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(advertiser) = taken {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || drop(advertiser));
+            } else {
+                drop(advertiser);
+            }
+        }
     }
 }
 
@@ -202,16 +241,16 @@ pub async fn run_server(
         tracing::warn!("failed to initialize Bonjour advertisement: {error}");
         None
     });
-    let advertiser = Arc::new(Mutex::new(advertiser));
+    let advertiser = AdvertiserSlot::new(advertiser);
 
     if let Some(tx) = on_ready {
         let _ = tx.send(Ok(advertised_addr));
     }
 
     let serve_result = axum::serve(listener, app.layer(TraceLayer::new_for_http()))
-        .with_graceful_shutdown(shutdown_signal(shutdown, advertiser.clone()))
+        .with_graceful_shutdown(shutdown_signal(shutdown, advertiser.handle()))
         .await;
-    stop_advertiser(advertiser).await;
+    advertiser.stop().await;
     serve_result?;
 
     Ok(())
@@ -486,22 +525,18 @@ mod tests {
     #[tokio::test]
     async fn run_server_serves_files_on_advertised_and_loopback_addresses() {
         let root = temp_test_dir("integration");
-        let data_dir = temp_test_dir("integration-data");
         fs::write(root.join("track.mp3"), "hello").unwrap();
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let (ready_tx, ready_rx) = oneshot::channel();
         let task = tokio::spawn(run_server(
-            ServerConfig::new(&root)
-                .with_port(0)
-                .with_data_dir(&data_dir),
+            ServerConfig::new(&root).with_port(0).with_advertise(false),
             shutdown_rx,
             Some(ready_tx),
         ));
 
         let addr = ready_rx.await.unwrap().unwrap();
         assert!(!addr.ip().is_unspecified());
-        assert!(crate::server_id_path(&data_dir).is_file());
 
         let response: Vec<crate::FileInfo> = reqwest::get(format!("http://{addr}/files"))
             .await
@@ -526,7 +561,6 @@ mod tests {
         let _ = shutdown_tx.send(true);
         task.await.unwrap().unwrap();
         let _ = fs::remove_dir_all(root);
-        let _ = fs::remove_dir_all(data_dir);
     }
 
     #[test]
@@ -553,19 +587,40 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn run_server_starts_even_when_server_id_persistence_fails_and_stops_on_drop() {
-        let root = temp_test_dir("unwritable-id");
-        let blocked_dir = root.join("not-a-directory");
-        fs::write(root.join("track.mp3"), "hello").unwrap();
+    #[test]
+    fn bonjour_startup_handles_failures_and_persists_id_without_broadcasting_on_5353() {
+        let data_dir = temp_test_dir("bonjour-data");
+        let config = ServerConfig::new("/music").with_data_dir(&data_dir);
+
+        // Daemon startup error returns None gracefully instead of failing.
+        let failed = super::start_bonjour_advertiser_with(&config, 41324, || {
+            Err(anyhow::anyhow!("mDNS unavailable"))
+        });
+        assert!(failed.is_none());
+        assert!(crate::server_id_path(&data_dir).is_file());
+
+        // Unwritable data_dir still succeeds with an ephemeral id on an ephemeral mDNS port.
+        let blocked_dir = data_dir.join("not-a-directory");
         fs::write(&blocked_dir, b"occupied").unwrap();
+        let blocked_config = ServerConfig::new("/music").with_data_dir(&blocked_dir);
+        let advertiser = super::start_bonjour_advertiser_with(&blocked_config, 41324, || {
+            super::Advertiser::new_with_port(0)
+        });
+        assert!(advertiser.is_some());
+        drop(advertiser);
+
+        let _ = fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn run_server_stops_cleanly_when_shutdown_sender_is_dropped() {
+        let root = temp_test_dir("drop-shutdown");
+        fs::write(root.join("track.mp3"), "hello").unwrap();
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let (ready_tx, ready_rx) = oneshot::channel();
         let task = tokio::spawn(run_server(
-            ServerConfig::new(&root)
-                .with_port(0)
-                .with_data_dir(&blocked_dir),
+            ServerConfig::new(&root).with_port(0).with_advertise(false),
             shutdown_rx,
             Some(ready_tx),
         ));

@@ -1,8 +1,10 @@
 //! Bonjour advertising: `_minimoonsync._tcp` with `id`, `name`, and `pv` TXT records.
 
+use crate::network::{is_excluded_interface, is_usable_private_ipv4};
 use anyhow::Result;
-use mdns_sd::{ServiceDaemon, ServiceInfo};
+use mdns_sd::{IfKind, IfPredicate, ServiceDaemon, ServiceInfo};
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -15,7 +17,8 @@ pub const PROTOCOL_VERSION: &str = "1";
 const FALLBACK_DISPLAY_NAME: &str = "Minimoon Sync";
 const FALLBACK_HOST_LABEL: &str = "minimoon-sync";
 const MAX_DNS_LABEL_BYTES: usize = 63;
-const MAX_MDNS_HOST_LABEL_BYTES: usize = 248;
+const UNREGISTER_TIMEOUT: Duration = Duration::from_millis(250);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Details advertised for a running sync server instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +45,15 @@ impl Advertiser {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_with_port(port: u16) -> Result<Self> {
+        Ok(Self {
+            daemon: ServiceDaemon::new_with_port(port)?,
+            fullname: None,
+            current: None,
+        })
+    }
+
     /// Advertises the service, replacing any earlier advertisement whose details differ.
     pub fn advertise(&mut self, advertisement: &Advertisement) -> Result<()> {
         if self.current.as_ref() == Some(advertisement) {
@@ -62,7 +74,7 @@ impl Advertiser {
     pub fn withdraw(&mut self) {
         if let Some(fullname) = self.fullname.take() {
             if let Ok(done) = self.daemon.unregister(&fullname) {
-                let _ = done.recv_timeout(Duration::from_secs(1));
+                let _ = done.recv_timeout(UNREGISTER_TIMEOUT);
             }
         }
         self.current = None;
@@ -73,7 +85,7 @@ impl Drop for Advertiser {
     fn drop(&mut self) {
         self.withdraw();
         if let Ok(done) = self.daemon.shutdown() {
-            let _ = done.recv_timeout(Duration::from_millis(500));
+            let _ = done.recv_timeout(SHUTDOWN_TIMEOUT);
         }
     }
 }
@@ -144,19 +156,33 @@ fn strip_local_suffix(raw: &str) -> &str {
     }
 }
 
+/// Normalizes an OS hostname into a single-label mDNS hostname (`<label>.local.`, RFC 6762 §3).
 fn normalize_host_label(raw_host: &str) -> String {
-    let base = strip_local_suffix(raw_host)
+    let first_label = strip_local_suffix(raw_host)
+        .trim()
+        .split('.')
+        .find(|segment| !segment.trim().is_empty())
+        .unwrap_or("");
+    let base = first_label
         .trim()
         .chars()
         .map(|ch| if ch.is_whitespace() { '-' } else { ch })
         .collect::<String>();
-    let base = base.trim_matches(|ch| ch == '-' || ch == '.');
-    let label = if base.is_empty() {
+    let base = base.trim_matches('-');
+    let truncated = truncate_utf8(base, MAX_DNS_LABEL_BYTES).trim_end_matches('-');
+    let label = if truncated.is_empty() {
         FALLBACK_HOST_LABEL
     } else {
-        truncate_utf8(base, MAX_MDNS_HOST_LABEL_BYTES)
+        truncated
     };
     format!("{label}.local.")
+}
+
+fn is_advertisable_interface(name: &str, ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ipv4) => is_usable_private_ipv4(ipv4) && !is_excluded_interface(name),
+        IpAddr::V6(_) => false,
+    }
 }
 
 fn build_service_info(advertisement: &Advertisement) -> Result<ServiceInfo> {
@@ -175,10 +201,14 @@ fn build_service_info_with_host(
         .unwrap_or(FALLBACK_DISPLAY_NAME);
     let instance = truncate_label(display_name);
     let host = normalize_host_label(raw_host);
-    Ok(
-        ServiceInfo::new(SERVICE_TYPE, &instance, &host, "", advertisement.port, txt)?
-            .enable_addr_auto(),
-    )
+    // The HTTP listener binds IPv4 only (`0.0.0.0`), so advertise only reachable private
+    // LAN IPv4 interfaces (excluding IPv6, loopback, link-local, and VPN/virtual tunnels).
+    let mut info = ServiceInfo::new(SERVICE_TYPE, &instance, &host, "", advertisement.port, txt)?
+        .enable_addr_auto();
+    info.set_interfaces(vec![IfKind::Predicate(IfPredicate::new(|intf| {
+        is_advertisable_interface(&intf.name, intf.ip())
+    }))]);
+    Ok(info)
 }
 
 fn build_txt_records(advertisement: &Advertisement) -> HashMap<String, String> {
@@ -226,6 +256,7 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
     fn builds_service_info_matching_shared_contract() {
@@ -287,13 +318,63 @@ mod tests {
         assert_eq!(normalize_host_label("vader-2.local"), "vader-2.local.");
         assert_eq!(normalize_host_label("vader-2.local."), "vader-2.local.");
         assert_eq!(normalize_host_label("MILES-PC.LOCAL"), "MILES-PC.local.");
+        assert_eq!(
+            normalize_host_label("workstation.corp.example.com"),
+            "workstation.local."
+        );
+        assert_eq!(
+            normalize_host_label(".leading-dot.local"),
+            "leading-dot.local."
+        );
         assert_eq!(normalize_host_label("   "), "minimoon-sync.local.");
         assert_eq!(normalize_host_label("my host"), "my-host.local.");
+
+        let hyphen_at_limit = format!("{}-tail", "a".repeat(62));
+        assert_eq!(
+            normalize_host_label(&hyphen_at_limit),
+            format!("{}.local.", "a".repeat(62))
+        );
 
         assert_eq!(normalize_display_name("vader-2.local"), "vader-2");
         assert_eq!(normalize_display_name("MILES-PC.LOCAL."), "MILES-PC");
         assert_eq!(normalize_display_name("aé"), "aé");
         assert_eq!(normalize_display_name("  "), FALLBACK_DISPLAY_NAME);
+    }
+
+    #[test]
+    fn filters_to_usable_private_ipv4_lan_interfaces() {
+        assert!(is_advertisable_interface(
+            "en0",
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 17))
+        ));
+        assert!(is_advertisable_interface(
+            "Wi-Fi",
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))
+        ));
+        assert!(!is_advertisable_interface(
+            "utun0",
+            IpAddr::V4(Ipv4Addr::new(10, 8, 0, 2))
+        ));
+        assert!(!is_advertisable_interface(
+            "docker0",
+            IpAddr::V4(Ipv4Addr::new(172, 17, 0, 1))
+        ));
+        assert!(!is_advertisable_interface(
+            "lo0",
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        ));
+        assert!(!is_advertisable_interface(
+            "en0",
+            IpAddr::V4(Ipv4Addr::new(169, 254, 1, 2))
+        ));
+        assert!(!is_advertisable_interface(
+            "en0",
+            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))
+        ));
+        assert!(!is_advertisable_interface(
+            "en0",
+            IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1))
+        ));
     }
 
     #[test]
@@ -303,7 +384,8 @@ mod tests {
 
     #[test]
     fn advertiser_advertise_and_withdraw_lifecycle() {
-        let mut advertiser = Advertiser::new().unwrap();
+        // Use an ephemeral port in tests so unit tests never broadcast on UDP 5353.
+        let mut advertiser = Advertiser::new_with_port(0).unwrap();
         let first = Advertisement {
             server_id: Uuid::new_v4(),
             name: "Studio Mac".to_string(),
