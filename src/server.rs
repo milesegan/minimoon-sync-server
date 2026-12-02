@@ -1,6 +1,8 @@
+use crate::bonjour::{default_display_name, Advertisement, Advertiser};
 use crate::data::{
     iter_files_with_options, resolve_syncable_file_path_with_options, FileAccessOptions,
 };
+use crate::identity::resolve_server_id;
 use crate::network;
 use anyhow::Result;
 use axum::extract::RawQuery;
@@ -9,11 +11,13 @@ use axum::{response::IntoResponse, routing::get, Json, Router};
 use percent_encoding::percent_decode_str;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot::{Receiver, Sender};
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::{services::ServeDir, trace::TraceLayer};
 use tracing::debug;
+use uuid::Uuid;
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -21,6 +25,10 @@ pub struct ServerConfig {
     pub selected_roots: Vec<String>,
     pub port: u16,
     pub allow_top_level_directory_symlinks: bool,
+    pub advertise: bool,
+    pub server_name: Option<String>,
+    pub server_id: Option<Uuid>,
+    pub data_dir: Option<PathBuf>,
 }
 
 impl ServerConfig {
@@ -30,6 +38,10 @@ impl ServerConfig {
             selected_roots: Vec::new(),
             port: network::listen_port(),
             allow_top_level_directory_symlinks: false,
+            advertise: true,
+            server_name: None,
+            server_id: None,
+            data_dir: None,
         }
     }
 
@@ -48,6 +60,26 @@ impl ServerConfig {
         self
     }
 
+    pub fn with_advertise(mut self, advertise: bool) -> Self {
+        self.advertise = advertise;
+        self
+    }
+
+    pub fn with_server_name(mut self, server_name: impl Into<String>) -> Self {
+        self.server_name = Some(server_name.into());
+        self
+    }
+
+    pub fn with_server_id(mut self, server_id: Uuid) -> Self {
+        self.server_id = Some(server_id);
+        self
+    }
+
+    pub fn with_data_dir(mut self, data_dir: impl Into<PathBuf>) -> Self {
+        self.data_dir = Some(data_dir.into());
+        self
+    }
+
     fn file_access_options(&self) -> FileAccessOptions {
         FileAccessOptions {
             allow_top_level_directory_symlinks: self.allow_top_level_directory_symlinks,
@@ -55,10 +87,53 @@ impl ServerConfig {
     }
 }
 
-async fn shutdown_signal(signal: Receiver<bool>) {
-    tokio::select! {
-        _ = signal => {},
+fn start_bonjour_advertiser(config: &ServerConfig, port: u16) -> Option<Advertiser> {
+    if !config.advertise {
+        return None;
     }
+
+    let server_id = resolve_server_id(config.server_id, config.data_dir.as_deref());
+    let name = config
+        .server_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(default_display_name);
+    let advertisement = Advertisement {
+        server_id,
+        name,
+        port,
+    };
+
+    let mut advertiser = match Advertiser::new() {
+        Ok(advertiser) => advertiser,
+        Err(error) => {
+            tracing::warn!("Bonjour advertisement unavailable: {error:#}");
+            return None;
+        }
+    };
+
+    if let Err(error) = advertiser.advertise(&advertisement) {
+        tracing::warn!("failed to advertise over Bonjour: {error:#}");
+        return None;
+    }
+
+    Some(advertiser)
+}
+
+async fn stop_advertiser(advertiser: Arc<Mutex<Option<Advertiser>>>) {
+    let taken = advertiser.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(advertiser) = taken {
+        let _ = tokio::task::spawn_blocking(move || drop(advertiser)).await;
+    }
+}
+
+async fn shutdown_signal(signal: Receiver<bool>, advertiser: Arc<Mutex<Option<Advertiser>>>) {
+    let _ = signal.await;
+    // Withdraw before axum closes the listener so a restarting server cannot
+    // race its fresh advertisement against our goodbye packet.
+    stop_advertiser(advertiser).await;
 }
 
 pub async fn run_server(
@@ -116,13 +191,28 @@ pub async fn run_server(
 
     let bound_addr = listener.local_addr()?;
     let advertised_addr = SocketAddr::from((advertised_ip, bound_addr.port()));
+
+    let config_for_bonjour = config.clone();
+    let bound_port = bound_addr.port();
+    let advertiser = tokio::task::spawn_blocking(move || {
+        start_bonjour_advertiser(&config_for_bonjour, bound_port)
+    })
+    .await
+    .unwrap_or_else(|error| {
+        tracing::warn!("failed to initialize Bonjour advertisement: {error}");
+        None
+    });
+    let advertiser = Arc::new(Mutex::new(advertiser));
+
     if let Some(tx) = on_ready {
         let _ = tx.send(Ok(advertised_addr));
     }
 
-    axum::serve(listener, app.layer(TraceLayer::new_for_http()))
-        .with_graceful_shutdown(shutdown_signal(shutdown))
-        .await?;
+    let serve_result = axum::serve(listener, app.layer(TraceLayer::new_for_http()))
+        .with_graceful_shutdown(shutdown_signal(shutdown, advertiser.clone()))
+        .await;
+    stop_advertiser(advertiser).await;
+    serve_result?;
 
     Ok(())
 }
@@ -396,18 +486,23 @@ mod tests {
     #[tokio::test]
     async fn run_server_serves_files_on_advertised_and_loopback_addresses() {
         let root = temp_test_dir("integration");
+        let data_dir = temp_test_dir("integration-data");
         fs::write(root.join("track.mp3"), "hello").unwrap();
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let (ready_tx, ready_rx) = oneshot::channel();
         let task = tokio::spawn(run_server(
-            ServerConfig::new(&root).with_port(0),
+            ServerConfig::new(&root)
+                .with_port(0)
+                .with_data_dir(&data_dir),
             shutdown_rx,
             Some(ready_tx),
         ));
 
         let addr = ready_rx.await.unwrap().unwrap();
         assert!(!addr.ip().is_unspecified());
+        assert!(crate::server_id_path(&data_dir).is_file());
+
         let response: Vec<crate::FileInfo> = reqwest::get(format!("http://{addr}/files"))
             .await
             .unwrap()
@@ -429,6 +524,66 @@ mod tests {
         assert_eq!(body.as_ref(), b"hello");
 
         let _ = shutdown_tx.send(true);
+        task.await.unwrap().unwrap();
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn server_config_defaults_and_builders() {
+        let id = super::Uuid::new_v4();
+        let default_config = ServerConfig::new("/music");
+        assert!(default_config.advertise);
+        assert_eq!(default_config.port, crate::listen_port());
+        assert!(default_config.server_name.is_none());
+        assert!(default_config.server_id.is_none());
+        assert!(default_config.data_dir.is_none());
+
+        let configured = default_config
+            .with_advertise(false)
+            .with_server_name("Living Room")
+            .with_server_id(id)
+            .with_data_dir("/tmp/sync-data");
+        assert!(!configured.advertise);
+        assert_eq!(configured.server_name.as_deref(), Some("Living Room"));
+        assert_eq!(configured.server_id, Some(id));
+        assert_eq!(
+            configured.data_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/sync-data"))
+        );
+    }
+
+    #[tokio::test]
+    async fn run_server_starts_even_when_server_id_persistence_fails_and_stops_on_drop() {
+        let root = temp_test_dir("unwritable-id");
+        let blocked_dir = root.join("not-a-directory");
+        fs::write(root.join("track.mp3"), "hello").unwrap();
+        fs::write(&blocked_dir, b"occupied").unwrap();
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let task = tokio::spawn(run_server(
+            ServerConfig::new(&root)
+                .with_port(0)
+                .with_data_dir(&blocked_dir),
+            shutdown_rx,
+            Some(ready_tx),
+        ));
+
+        let addr = ready_rx.await.unwrap().unwrap();
+        let body = reqwest::get(format!(
+            "http://127.0.0.1:{}/file-by-path?path=track.mp3",
+            addr.port()
+        ))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+        assert_eq!(body.as_ref(), b"hello");
+
+        // Dropping the shutdown sender (like an embedding app exiting) cleanly stops the server.
+        drop(shutdown_tx);
         task.await.unwrap().unwrap();
         let _ = fs::remove_dir_all(root);
     }

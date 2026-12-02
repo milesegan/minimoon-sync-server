@@ -27,12 +27,19 @@ struct CliOptions {
 async fn main() -> Result<()> {
     let options = parse_args(std::env::args().skip(1))?;
 
-    tracing_subscriber::fmt()
-        .with_max_level(if options.verbose {
-            LevelFilter::DEBUG
-        } else {
-            LevelFilter::OFF
-        })
+    let level = if options.verbose {
+        LevelFilter::DEBUG
+    } else {
+        LevelFilter::WARN
+    };
+    let filter = tracing_subscriber::filter::Targets::new()
+        .with_default(level)
+        .with_target("mdns_sd", LevelFilter::ERROR);
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer())
+        .with(filter)
         .init();
 
     let root_dir = options.root_dir;
@@ -81,14 +88,34 @@ async fn main() -> Result<()> {
         Err(_) => bail!("server stopped before reporting readiness"),
     }
 
-    tokio::signal::ctrl_c()
-        .await
-        .context("failed to listen for Ctrl-C")?;
+    wait_for_shutdown_signal().await?;
     let _ = shutdown_tx.send(true);
     server_task.await??;
     println!("Stopped sharing on port {port}.");
 
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm =
+            signal(SignalKind::terminate()).context("failed to listen for SIGTERM")?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => {
+                result.context("failed to listen for Ctrl-C")?;
+            }
+            _ = sigterm.recv() => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c()
+            .await
+            .context("failed to listen for Ctrl-C")
+    }
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<CliOptions> {
