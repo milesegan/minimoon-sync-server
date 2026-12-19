@@ -301,6 +301,22 @@ async fn serves_the_router_over_each_tunnel() {
 }
 
 #[tokio::test]
+async fn missing_share_fails_without_losing_the_only_worker() {
+    let mut mock = MockUsbmuxd::start().await;
+    mock.attach(1, "USB");
+    let running = start(mock.options(1));
+    let mut tunnel = mock.next_tunnel().await;
+    fs::remove_dir_all(&running.root).unwrap();
+    let response = phone_get(&mut tunnel, "/files").await;
+    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+    fs::create_dir(&running.root).unwrap();
+    let mut tunnel = mock.next_tunnel().await;
+    let response = phone_get(&mut tunnel, "/files").await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    running.stop().await;
+}
+
+#[tokio::test]
 async fn usb_session_identifies_one_share_across_tunnels() {
     let mut previous = None;
     for _ in 0..2 {

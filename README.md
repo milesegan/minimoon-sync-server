@@ -50,6 +50,10 @@ Optional flags:
 - `GET /file-by-path?path=Album%2Ftrack.mp3` downloads a syncable file by relative path.
 - `GET /file/...` serves files from the shared directory. This legacy endpoint is deprecated and will be removed in a future update. Use `/file-by-path?path=...` for all new clients.
 
+If the shared directory disappears or the scan reports an error, `GET /files` returns HTTP 503. Clients should retry before planning any deletions.
+
+When embedding the server, pass relative file or directory paths to `with_selected_roots`. The selection applies to listings and downloads, including the legacy route. Selecting `Album` includes `Album/track.mp3` and excludes `Album Live/track.mp3`. An empty selection shares the whole directory.
+
 ## Syncable Files
 
 The server includes these extensions:

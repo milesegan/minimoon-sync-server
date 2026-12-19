@@ -508,10 +508,7 @@ impl Iterator for FileInfoIter {
         loop {
             let path = match entries.next()? {
                 Ok(path) => path,
-                Err(error) => {
-                    eprintln!("{error:?}");
-                    continue;
-                }
+                Err(error) => return Some(Err(error.into())),
             };
             let relative_path = match path.strip_prefix(&self.root_path) {
                 Ok(path) => path,
@@ -547,7 +544,12 @@ pub fn iter_files_with_options(
     let entries = if root_path.as_os_str().is_empty() {
         None
     } else {
-        let pattern = format!("{}/**/*", root_path.to_string_lossy());
+        // A missing mount must not look like an empty library to a syncing phone.
+        anyhow::ensure!(root_path.is_dir(), "shared directory is unavailable");
+        let root = root_path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("invalid shared directory name"))?;
+        let pattern = format!("{}/**/*", glob::Pattern::escape(root));
         Some(glob(&pattern)?)
     };
 
