@@ -180,6 +180,24 @@ pub async fn run_server(
     shutdown: Receiver<bool>,
     on_ready: Option<Sender<Result<SocketAddr, String>>>,
 ) -> Result<()> {
+    run_server_inner(config, shutdown, on_ready, true).await
+}
+
+/// Start LAN sharing without retrying a busy port when another transport is available.
+pub async fn run_server_without_retry(
+    config: ServerConfig,
+    shutdown: Receiver<bool>,
+    on_ready: Option<Sender<Result<SocketAddr, String>>>,
+) -> Result<()> {
+    run_server_inner(config, shutdown, on_ready, false).await
+}
+
+async fn run_server_inner(
+    config: ServerConfig,
+    shutdown: Receiver<bool>,
+    on_ready: Option<Sender<Result<SocketAddr, String>>>,
+    retry_busy_port: bool,
+) -> Result<()> {
     if config.root_dir.as_os_str().is_empty() {
         return Ok(());
     }
@@ -204,7 +222,7 @@ pub async fn run_server(
         match tokio::net::TcpListener::bind(bind_addr).await {
             Ok(listener) => break listener,
             Err(e) => {
-                if e.kind() == std::io::ErrorKind::AddrInUse {
+                if retry_busy_port && e.kind() == std::io::ErrorKind::AddrInUse {
                     eprintln!(
                         "Port {} on all IPv4 interfaces is in use, retrying in 100ms...",
                         config.port
@@ -527,6 +545,28 @@ mod tests {
         assert_eq!(body.as_ref(), b"hello");
         let _ = fs::remove_dir_all(root);
         let _ = fs::remove_dir_all(outside);
+    }
+
+    #[tokio::test]
+    async fn busy_port_reports_failure_without_blocking_usb_startup() {
+        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let server = super::run_server_without_retry(
+            ServerConfig::new(".").with_port(port).with_advertise(false),
+            shutdown_rx,
+            Some(ready_tx),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .expect("busy LAN port should not retry")
+            .unwrap();
+        assert!(ready_rx
+            .await
+            .unwrap()
+            .unwrap_err()
+            .contains(&port.to_string()));
     }
 
     #[tokio::test]

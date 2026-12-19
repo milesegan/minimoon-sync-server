@@ -166,7 +166,7 @@ async fn handle_client(
             }
             let refuse = state
                 .refuse_connects
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_ok();
             if refuse {
                 write_message(&mut stream, 1, &result(3)).await.unwrap();

@@ -30,7 +30,7 @@ The server listens on all IPv4 interfaces, advertises `_minimoonsync._tcp` over 
 Optional flags:
 
 - `--verbose` or `-v` enables request and path-resolution debug logging.
-- `--usb` also serves the iPhone app over the USB cable (see [USB Transport](#usb-transport)) and prints USB connection changes. The LAN listener keeps running either way. Not available on Windows yet.
+- `--usb` also serves the iPhone app over the USB cable (see [USB Transport](#usb-transport)) and prints USB connection changes. When LAN sharing is available, both transports run together. If no private LAN address is available or the LAN port is busy, USB starts on its own. Restart the server to enable LAN sharing once it becomes available. Not available on Windows yet.
 - `--allow-top-level-directory-symlinks` lets top-level directory symlinks inside the shared directory point to syncable files outside the shared directory. This is off by default.
 
 ## HTTP API
@@ -119,21 +119,24 @@ use tokio::sync::{oneshot, watch};
 let config = ServerConfig::new(path).with_selected_roots(selected_roots);
 let (status_tx, mut status_rx) = watch::channel(UsbStatus::default());
 let (usb_shutdown_tx, usb_shutdown_rx) = oneshot::channel();
-tokio::spawn(run_usb_transport(
+let usb_task = tokio::spawn(run_usb_transport(
     config,
     UsbOptions::default(),
     usb_shutdown_rx,
     Some(status_tx),
 ));
 
-// Show status in the UI whenever it changes.
-while status_rx.changed().await.is_ok() {
-    let status = status_rx.borrow_and_update().clone();
-    println!("{}", status.summary()); // e.g. "iPhone connected over USB"
-}
+// Observe status independently so the caller can stop sharing.
+let monitor = tokio::spawn(async move {
+    while status_rx.changed().await.is_ok() {
+        println!("{}", status_rx.borrow_and_update().summary());
+    }
+});
 
-// Stop it (e.g. when the shared folder changes), then start again with the new config.
+tokio::signal::ctrl_c().await?;
 let _ = usb_shutdown_tx.send(true);
+usb_task.await??;
+monitor.await?;
 ```
 
 `run_usb_transport` runs alongside `run_server` with its own shutdown channel. It does not need a LAN address, so USB sync also works when the computer is offline. It returns after shutdown and publishes a final `Stopped` status.
