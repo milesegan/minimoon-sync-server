@@ -76,11 +76,15 @@ It excludes hidden files/directories and common Windows metadata files:
 
 ## USB Transport
 
-Wi-Fi is slow for large libraries, so the same HTTP API can also be carried over the USB cable. USB is supported on macOS (and Linux); Windows is HTTP-only for now. It is an additional transport: the LAN listener on `41324` is unchanged, and both transports serve the same router, so `/files` filtering and `/file-by-path` validation are identical.
+Wi-Fi is slow for large libraries, so the same HTTP API can also be carried over the USB cable. USB is supported on macOS (and Linux); Windows is HTTP-only for now. It is an additional transport: the LAN listener on `41324` is unchanged, and both transports share the current sync routes, so `/files` filtering and `/file-by-path` validation are identical.
 
 Through usbmuxd only the computer can open a connection, and only to a TCP port the iPhone app is listening on. So the direction is reversed: the desktop connects to the phone, and then serves HTTP to it over that connection.
 
+The deprecated LAN-only `/file/<path>` route is unavailable over USB.
+
 ### Contract with the iOS app
+
+Each USB server run generates a UUID and includes it in the `X-MiniMoon-USB-Session` response header. `GET /usb-session` returns 204 with that header. The app checks it before applying a plan and validates the listing and each download against it. After restarting the server or switching computers, prepare again. The identifier prevents accidentally mixing shares and does not authenticate a peer.
 
 - While sync is active, the iOS app listens on device port **`41325`** (`USB_DEVICE_PORT`). It stops listening when sync ends.
 - The desktop watches usbmuxd for iPhones attached over USB (network-attached devices are ignored). For each one it keeps a pool of `pool_size` tunnels (default **8**, `DEFAULT_USB_POOL_SIZE`) open to port `41325`.

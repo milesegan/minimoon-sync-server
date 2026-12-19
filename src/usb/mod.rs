@@ -4,16 +4,17 @@
 //! phone is listening on. So while sync is active the iOS app listens on
 //! [`USB_DEVICE_PORT`], and this module keeps a pool of usbmux tunnels open to
 //! that port on every attached iPhone. Each tunnel is an ordinary HTTP/1.1
-//! connection with the phone as the client, served by the same router as the
-//! LAN listener. See the README for the full contract with the iOS app.
+//! connection with the phone as the client, served by the same sync handlers as
+//! the LAN listener. See the README for the full contract with the iOS app.
 
 mod usbmux;
 
 pub use usbmux::{UsbmuxdAddr, USBMUXD_SOCKET_ADDRESS_ENV};
 
-use crate::server::{build_app, ServerConfig};
+use crate::server::{sync_router, with_http_layers, ServerConfig};
 use anyhow::Result;
-use axum::Router;
+use axum::http::{HeaderValue, StatusCode};
+use axum::{middleware, response::Response, routing::get, Router};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use std::collections::HashMap;
@@ -161,7 +162,7 @@ impl UsbStatus {
 /// Serves the sync API over USB to every attached iPhone until `shutdown` fires.
 ///
 /// Runs independently of [`crate::run_server`]: the LAN listener is unaffected,
-/// and USB keeps working without a LAN. Both use the same router, so file
+/// and USB keeps working without a LAN. Both use the same sync handlers, so file
 /// filtering and path validation are identical. If `status` is given, it
 /// receives every change to [`UsbStatus`].
 pub async fn run_usb_transport(
@@ -186,12 +187,24 @@ pub async fn run_usb_transport(
         return Ok(());
     }
 
-    let app = build_app(config);
+    // A new share (even on the same computer) must not inherit a previous plan.
+    // This identifies a run, not a device, and is not an authentication credential.
+    let session = HeaderValue::from_str(&uuid::Uuid::new_v4().to_string())?;
+    let app = with_http_layers(sync_router(config))
+        .route("/usb-session", get(|| async { StatusCode::NO_CONTENT }))
+        .layer(middleware::map_response(move |mut response: Response| {
+            response
+                .headers_mut()
+                .insert("x-minimoon-usb-session", session.clone());
+            async move { response }
+        }));
+    let mut pools = HashMap::new();
     tokio::select! {
         _ = shutdown => {}
-        _ = supervise(app, options, status.clone()) => {}
+        _ = supervise(app, options, status.clone(), &mut pools) => {}
     }
-    // Dropping `supervise` aborted every device pool and closed its tunnels.
+    // Wait for every tunnel to close before a caller starts sharing a new folder.
+    stop_pools(&mut pools).await;
     status.send_replace(UsbStatus {
         service: UsbServiceState::Stopped,
         devices: Vec::new(),
@@ -199,9 +212,26 @@ pub async fn run_usb_transport(
     Ok(())
 }
 
+type DevicePools = HashMap<u64, JoinSet<()>>;
+
+async fn stop_pools(pools: &mut DevicePools) {
+    for pool in pools.values_mut() {
+        pool.abort_all();
+    }
+    for pool in pools.values_mut() {
+        pool.shutdown().await;
+    }
+    pools.clear();
+}
+
 /// Watches usbmuxd for devices and runs a tunnel pool for each USB attachment.
 /// Never returns; it is cancelled by dropping it.
-async fn supervise(app: Router, options: UsbOptions, status: watch::Sender<UsbStatus>) {
+async fn supervise(
+    app: Router,
+    options: UsbOptions,
+    status: watch::Sender<UsbStatus>,
+    pools: &mut DevicePools,
+) {
     let options = Arc::new(options);
     loop {
         let mut stream = match usbmux::listen(&options.usbmuxd_addr).await {
@@ -221,8 +251,6 @@ async fn supervise(app: Router, options: UsbOptions, status: watch::Sender<UsbSt
         };
 
         status.send_modify(|s| s.service = UsbServiceState::Available);
-        // Dropping a JoinSet aborts its tasks, which closes that device's tunnels.
-        let mut pools: HashMap<u64, JoinSet<()>> = HashMap::new();
         loop {
             let message = match usbmux::read_message(&mut stream).await {
                 Ok(message) => message,
@@ -236,10 +264,7 @@ async fn supervise(app: Router, options: UsbOptions, status: watch::Sender<UsbSt
                     if pools.contains_key(&device.device_id) {
                         continue;
                     }
-                    debug!(
-                        "iPhone {} attached over USB as device {}",
-                        device.serial_number, device.device_id
-                    );
+                    debug!("iPhone attached over USB as device {}", device.device_id);
                     status.send_modify(|s| {
                         s.devices.push(UsbDeviceStatus {
                             device_id: device.device_id,
@@ -257,7 +282,10 @@ async fn supervise(app: Router, options: UsbOptions, status: watch::Sender<UsbSt
                     debug!("ignoring {} attachment", device.connection_type);
                 }
                 Ok(ListenEvent::Detached { device_id }) => {
-                    if pools.remove(&device_id).is_some() {
+                    if let Some(pool) = pools.get_mut(&device_id) {
+                        // Let the old connection guards drop before this ID can be reused.
+                        pool.shutdown().await;
+                        pools.remove(&device_id);
                         debug!("device {device_id} detached");
                         status.send_modify(|s| s.devices.retain(|d| d.device_id != device_id));
                     }
@@ -269,7 +297,7 @@ async fn supervise(app: Router, options: UsbOptions, status: watch::Sender<UsbSt
             }
         }
 
-        drop(pools);
+        stop_pools(pools).await;
         set_unavailable(
             &status,
             "The iPhone USB service (usbmuxd) stopped. Reconnecting…".to_string(),

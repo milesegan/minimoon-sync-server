@@ -202,7 +202,7 @@ async fn run_server_inner(
         return Ok(());
     }
 
-    let app = build_app(config.clone());
+    let app = with_http_layers(build_router(config.clone()));
 
     let advertised_ip = match network::preferred_bind_ip() {
         Ok(ip) => ip,
@@ -328,14 +328,12 @@ async fn download_file_query_handler(
 }
 
 /// The router with the layers every transport serves it with.
-pub(crate) fn build_app(config: ServerConfig) -> Router {
+pub(crate) fn with_http_layers(router: Router) -> Router {
     let cors = CorsLayer::new()
         .allow_methods([Method::GET])
         .allow_origin(Any);
 
-    build_router(config)
-        .layer(cors)
-        .layer(TraceLayer::new_for_http())
+    router.layer(cors).layer(TraceLayer::new_for_http())
 }
 
 pub fn build_router(config: ServerConfig) -> Router {
@@ -344,13 +342,17 @@ pub fn build_router(config: ServerConfig) -> Router {
     // will be removed in a future update.
     let deprecated_file_service = ServeDir::new(config.root_dir.clone());
 
+    sync_router(config).nest_service("/file", deprecated_file_service)
+}
+
+/// Only LAN needs the legacy unfiltered static file service.
+pub(crate) fn sync_router(config: ServerConfig) -> Router {
     let file_access_options = config.file_access_options();
     let files_dir = config.root_dir.clone();
     let files_selected_paths = config.selected_roots.clone();
     let query_dir = config.root_dir;
 
     Router::new()
-        .nest_service("/file", deprecated_file_service)
         .route(
             "/file-by-path",
             get(move |query| {

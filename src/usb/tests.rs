@@ -196,9 +196,10 @@ async fn wait_for(
     description: &str,
     predicate: impl Fn(&UsbStatus) -> bool,
 ) {
-    let reached = tokio::time::timeout(WAIT, status.wait_for(|s| predicate(s)))
-        .await
-        .is_ok();
+    let reached = matches!(
+        tokio::time::timeout(WAIT, status.wait_for(predicate)).await,
+        Ok(Ok(_))
+    );
     assert!(
         reached,
         "timed out waiting for {description}; last status: {:?}",
@@ -300,6 +301,40 @@ async fn serves_the_router_over_each_tunnel() {
 }
 
 #[tokio::test]
+async fn usb_session_identifies_one_share_across_tunnels() {
+    let mut previous = None;
+    for _ in 0..2 {
+        let mut mock = MockUsbmuxd::start().await;
+        mock.attach(1, "USB");
+        let running = start(mock.options(3));
+        let mut session = None;
+        for path in [
+            "/usb-session",
+            "/files",
+            "/file-by-path?path=Album%2Ftrack.mp3",
+        ] {
+            let response = phone_get(&mut mock.next_tunnel().await, path).await;
+            let status = if path == "/usb-session" { 204 } else { 200 };
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status}")),
+                "{response}"
+            );
+            let header = response
+                .lines()
+                .find_map(|line| line.strip_prefix("x-minimoon-usb-session: "))
+                .unwrap();
+            let id = uuid::Uuid::parse_str(header).unwrap();
+            assert_eq!(*session.get_or_insert(id), id);
+        }
+        assert_ne!(previous, session);
+        previous = session;
+        let response = phone_get(&mut mock.next_tunnel().await, "/file/notes.txt").await;
+        assert!(response.starts_with("HTTP/1.1 404"));
+        running.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn tunnels_serve_several_requests_with_keep_alive() {
     let mut mock = MockUsbmuxd::start().await;
     mock.attach(1, "USB");
@@ -398,6 +433,35 @@ fn backoff_doubles_up_to_the_limit_and_resets() {
     assert_eq!(delays, [250, 500, 1000, 2000, 2000, 2000]);
     backoff.reset();
     assert_eq!(backoff.next_delay(), Duration::from_millis(250));
+}
+
+#[tokio::test]
+async fn shutdown_finishes_all_workers_before_returning() {
+    let mut mock = MockUsbmuxd::start().await;
+    mock.attach(1, "USB");
+    mock.attach(2, "USB");
+    let mut running = start(mock.options(2));
+    wait_for(&mut running.status, "two full pools", |s| {
+        open_connections(s, 1) == Some(2) && open_connections(s, 2) == Some(2)
+    })
+    .await;
+
+    let status = running.stop().await;
+    assert_eq!(status.borrow().service, UsbServiceState::Stopped);
+    assert!(
+        status.has_changed().is_err(),
+        "no worker still holds a sender"
+    );
+    for _ in 0..4 {
+        let mut tunnel = mock.next_tunnel().await;
+        assert_eq!(
+            tokio::time::timeout(WAIT, tunnel.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    }
 }
 
 #[tokio::test]
