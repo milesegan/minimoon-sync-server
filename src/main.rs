@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use minimoon_sync_server::{
-    iter_files_with_options, preferred_bind_ip, run_server, FileAccessOptions, FileInfo,
-    ServerConfig,
+    iter_files_with_options, run_server, server::run_server_without_retry, FileAccessOptions,
+    FileInfo, ServerConfig,
 };
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -9,7 +9,7 @@ use tokio::sync::oneshot;
 use tracing_subscriber::filter::LevelFilter;
 
 const USAGE: &str =
-    "usage: minimoon-sync-server [--verbose] [--allow-top-level-directory-symlinks] <directory>";
+    "usage: minimoon-sync-server [--verbose] [--usb] [--allow-top-level-directory-symlinks] <directory>";
 const ANSI_RESET: &str = "\x1b[0m";
 const ANSI_BOLD: &str = "\x1b[1m";
 const ANSI_CYAN: &str = "\x1b[36m";
@@ -20,6 +20,7 @@ const ANSI_GREEN: &str = "\x1b[32m";
 struct CliOptions {
     root_dir: PathBuf,
     verbose: bool,
+    usb: bool,
     allow_top_level_directory_symlinks: bool,
 }
 
@@ -43,7 +44,6 @@ async fn main() -> Result<()> {
         .init();
 
     let root_dir = options.root_dir;
-    let ip = preferred_bind_ip()?;
     let hostname = gethostname::gethostname().to_string_lossy().into_owned();
     let file_access_options = FileAccessOptions {
         allow_top_level_directory_symlinks: options.allow_top_level_directory_symlinks,
@@ -55,45 +55,71 @@ async fn main() -> Result<()> {
     let shared_summary = summarize_files(&shared_files);
     let config = ServerConfig::new(root_dir.clone())
         .with_allow_top_level_directory_symlinks(options.allow_top_level_directory_symlinks);
-    let port = config.port;
     let use_color = stdout_supports_color();
+
+    let usb = options.usb.then(|| start_usb(config.clone()));
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let (ready_tx, ready_rx) = oneshot::channel();
-    let server_task = tokio::spawn(run_server(config, shutdown_rx, Some(ready_tx)));
+    let server_task = if usb.is_some() {
+        tokio::spawn(run_server_without_retry(
+            config,
+            shutdown_rx,
+            Some(ready_tx),
+        ))
+    } else {
+        tokio::spawn(run_server(config, shutdown_rx, Some(ready_tx)))
+    };
 
-    match ready_rx.await {
-        Ok(Ok(addr)) => {
-            println!("{}", startup_title(use_color));
-            println!(
-                "{}",
-                startup_table(
-                    &[
-                        ("Directory", root_dir.display().to_string()),
-                        ("Files", format_count(shared_summary.file_count)),
-                        ("Total size", format_file_size(shared_summary.total_size)),
-                        ("Hostname", hostname),
-                        ("LAN IP", ip.to_string()),
-                        (
-                            "App address",
-                            format!("http://{}:{}", addr.ip(), addr.port()),
-                        ),
-                    ],
-                    use_color
-                )
-            );
-            println!("{}", paint("Press Ctrl-C to stop.", ANSI_DIM, use_color));
+    let mut rows = vec![
+        ("Directory", root_dir.display().to_string()),
+        ("Files", format_count(shared_summary.file_count)),
+        ("Total size", format_file_size(shared_summary.total_size)),
+        ("Hostname", hostname),
+    ];
+    let ready = ready_rx
+        .await
+        .context("server stopped before reporting readiness")?;
+    match lan_address(ready, usb.is_some())? {
+        Some(addr) => {
+            rows.push(("LAN IP", addr.ip().to_string()));
+            rows.push(("App address", format!("http://{addr}")));
         }
-        Ok(Err(error)) => bail!(error),
-        Err(_) => bail!("server stopped before reporting readiness"),
+        None => rows.push(("LAN", "Unavailable".to_string())),
+    }
+    if usb.is_some() {
+        rows.push(("USB", usb_row()));
+    }
+    println!("{}", startup_title(use_color));
+    println!("{}", startup_table(&rows, use_color));
+    println!("{}", paint("Press Ctrl-C to stop.", ANSI_DIM, use_color));
+    if let Some(usb) = &usb {
+        usb.print_status_changes();
     }
 
     wait_for_shutdown_signal().await?;
     let _ = shutdown_tx.send(true);
+    if let Some(usb) = usb {
+        usb.stop().await?;
+    }
     server_task.await??;
-    println!("Stopped sharing on port {port}.");
+    println!("Stopped sharing.");
 
     Ok(())
+}
+
+fn lan_address(
+    ready: Result<std::net::SocketAddr, String>,
+    usb_enabled: bool,
+) -> Result<Option<std::net::SocketAddr>> {
+    match ready {
+        Ok(addr) => Ok(Some(addr)),
+        Err(error) if usb_enabled => {
+            eprintln!("{error} Continuing with USB.");
+            Ok(None)
+        }
+        Err(error) => bail!(error),
+    }
 }
 
 async fn wait_for_shutdown_signal() -> Result<()> {
@@ -121,11 +147,13 @@ async fn wait_for_shutdown_signal() -> Result<()> {
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<CliOptions> {
     let mut root_dir = None;
     let mut verbose = false;
+    let mut usb = false;
     let mut allow_top_level_directory_symlinks = false;
 
     for arg in args {
         match arg.as_str() {
             "--verbose" | "-v" => verbose = true,
+            "--usb" => usb = true,
             "--allow-top-level-directory-symlinks" => {
                 allow_top_level_directory_symlinks = true;
             }
@@ -150,11 +178,101 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<CliOptions> {
         bail!("directory does not exist: {}", path.display());
     }
 
+    if usb && !cfg!(feature = "usb") {
+        bail!("--usb requires building with the `usb` feature");
+    }
+
+    if usb && cfg!(windows) {
+        bail!("--usb is not supported on Windows yet");
+    }
+
     Ok(CliOptions {
         root_dir: path,
         verbose,
+        usb,
         allow_top_level_directory_symlinks,
     })
+}
+
+#[cfg(feature = "usb")]
+struct UsbTask {
+    shutdown: oneshot::Sender<bool>,
+    task: tokio::task::JoinHandle<Result<()>>,
+    status: tokio::sync::watch::Receiver<minimoon_sync_server::UsbStatus>,
+}
+
+#[cfg(feature = "usb")]
+fn start_usb(config: ServerConfig) -> UsbTask {
+    use minimoon_sync_server::{run_usb_transport, UsbOptions, UsbStatus};
+
+    let (status_tx, status) = tokio::sync::watch::channel(UsbStatus::default());
+    let (shutdown, shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(run_usb_transport(
+        config,
+        UsbOptions::default(),
+        shutdown_rx,
+        Some(status_tx),
+    ));
+    UsbTask {
+        shutdown,
+        task,
+        status,
+    }
+}
+
+#[cfg(feature = "usb")]
+impl UsbTask {
+    /// Prints the current USB status and then each change in what the user
+    /// would see, e.g. "iPhone connected over USB". Called after the startup
+    /// table so the lines do not land inside it.
+    fn print_status_changes(&self) {
+        let mut status = self.status.clone();
+        tokio::spawn(async move {
+            let mut last = String::new();
+            loop {
+                let summary = status.borrow_and_update().summary();
+                if summary != last {
+                    println!("USB: {summary}");
+                    last = summary;
+                }
+                if status.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    async fn stop(self) -> Result<()> {
+        let _ = self.shutdown.send(true);
+        self.task.await?
+    }
+}
+
+#[cfg(feature = "usb")]
+fn usb_row() -> String {
+    format!("device port {}", minimoon_sync_server::USB_DEVICE_PORT)
+}
+
+#[cfg(not(feature = "usb"))]
+struct UsbTask;
+
+#[cfg(not(feature = "usb"))]
+fn start_usb(_config: ServerConfig) -> UsbTask {
+    UsbTask
+}
+
+#[cfg(not(feature = "usb"))]
+impl UsbTask {
+    fn print_status_changes(&self) {}
+
+    async fn stop(self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(not(feature = "usb"))]
+fn usb_row() -> String {
+    String::new()
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -288,6 +406,30 @@ mod tests {
         .unwrap();
         assert!(options.allow_top_level_directory_symlinks);
         assert_eq!(options.root_dir, std::path::PathBuf::from("."));
+    }
+
+    #[test]
+    fn lan_failure_is_nonfatal_only_with_usb() {
+        let offline = Err("No private LAN address".to_string());
+        assert_eq!(super::lan_address(offline.clone(), true).unwrap(), None);
+        assert!(super::lan_address(offline, false).is_err());
+        let addr = "192.168.1.44:41324".parse().unwrap();
+        assert_eq!(super::lan_address(Ok(addr), true).unwrap(), Some(addr));
+    }
+
+    #[cfg(any(windows, not(feature = "usb")))]
+    #[test]
+    fn rejects_usb_when_unsupported() {
+        let error = parse_args(vec!["--usb".to_string(), ".".to_string()]).unwrap_err();
+        assert!(error.to_string().contains("--usb"));
+    }
+
+    #[cfg(all(feature = "usb", not(windows)))]
+    #[test]
+    fn parses_usb_flag() {
+        let options = parse_args(vec!["--usb".to_string(), ".".to_string()]).unwrap();
+        assert!(options.usb);
+        assert!(!parse_args(vec![".".to_string()]).unwrap().usb);
     }
 
     #[test]

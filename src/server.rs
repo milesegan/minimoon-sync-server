@@ -5,12 +5,12 @@ use crate::data::{
 use crate::identity::resolve_server_id;
 use crate::network;
 use anyhow::Result;
-use axum::extract::RawQuery;
+use axum::extract::{RawQuery, State};
 use axum::http::{header, Method, StatusCode};
 use axum::{response::IntoResponse, routing::get, Json, Router};
 use percent_encoding::percent_decode_str;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot::{Receiver, Sender};
@@ -78,6 +78,14 @@ impl ServerConfig {
     pub fn with_data_dir(mut self, data_dir: impl Into<PathBuf>) -> Self {
         self.data_dir = Some(data_dir.into());
         self
+    }
+
+    fn includes(&self, path: &str) -> bool {
+        self.selected_roots.is_empty()
+            || self
+                .selected_roots
+                .iter()
+                .any(|root| Path::new(path).starts_with(root))
     }
 
     fn file_access_options(&self) -> FileAccessOptions {
@@ -180,15 +188,29 @@ pub async fn run_server(
     shutdown: Receiver<bool>,
     on_ready: Option<Sender<Result<SocketAddr, String>>>,
 ) -> Result<()> {
+    run_server_inner(config, shutdown, on_ready, true).await
+}
+
+/// Start LAN sharing without retrying a busy port when another transport is available.
+pub async fn run_server_without_retry(
+    config: ServerConfig,
+    shutdown: Receiver<bool>,
+    on_ready: Option<Sender<Result<SocketAddr, String>>>,
+) -> Result<()> {
+    run_server_inner(config, shutdown, on_ready, false).await
+}
+
+async fn run_server_inner(
+    config: ServerConfig,
+    shutdown: Receiver<bool>,
+    on_ready: Option<Sender<Result<SocketAddr, String>>>,
+    retry_busy_port: bool,
+) -> Result<()> {
     if config.root_dir.as_os_str().is_empty() {
         return Ok(());
     }
 
-    let cors = CorsLayer::new()
-        .allow_methods([Method::GET])
-        .allow_origin(Any);
-
-    let app = build_router(config.clone()).layer(cors);
+    let app = with_http_layers(build_router(config.clone()));
 
     let advertised_ip = match network::preferred_bind_ip() {
         Ok(ip) => ip,
@@ -208,7 +230,7 @@ pub async fn run_server(
         match tokio::net::TcpListener::bind(bind_addr).await {
             Ok(listener) => break listener,
             Err(e) => {
-                if e.kind() == std::io::ErrorKind::AddrInUse {
+                if retry_busy_port && e.kind() == std::io::ErrorKind::AddrInUse {
                     eprintln!(
                         "Port {} on all IPv4 interfaces is in use, retrying in 100ms...",
                         config.port
@@ -247,7 +269,7 @@ pub async fn run_server(
         let _ = tx.send(Ok(advertised_addr));
     }
 
-    let serve_result = axum::serve(listener, app.layer(TraceLayer::new_for_http()))
+    let serve_result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal(shutdown, advertiser.handle()))
         .await;
     advertiser.stop().await;
@@ -256,19 +278,26 @@ pub async fn run_server(
     Ok(())
 }
 
-async fn list_files_handler(
-    dir_path: PathBuf,
-    selected_paths: Vec<String>,
-    file_access_options: FileAccessOptions,
-) -> impl IntoResponse {
-    let files = iter_files_with_options(dir_path, file_access_options)
-        .expect("can't list files")
-        .map(|file| file.expect("can't read file metadata"))
-        .filter(|f| {
-            selected_paths.is_empty() || selected_paths.iter().any(|p| f.path.starts_with(p))
-        })
-        .collect::<Vec<_>>();
-    Json(files)
+async fn list_files_handler(State(config): State<Arc<ServerConfig>>) -> impl IntoResponse {
+    // A partial listing could turn a read failure into a deletion plan. Fail the request
+    // without taking down the tunnel worker or blocking other devices during the scan.
+    let listing = tokio::task::spawn_blocking(move || -> Result<_> {
+        let mut files = Vec::new();
+        for entry in iter_files_with_options(&config.root_dir, config.file_access_options())? {
+            let file = entry?;
+            if config.includes(&file.path) {
+                files.push(file);
+            }
+        }
+        Ok(files)
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|result| result);
+    listing.map(Json).map_err(|error| {
+        tracing::warn!("could not list shared files: {error:#}");
+        StatusCode::SERVICE_UNAVAILABLE
+    })
 }
 
 fn extract_path_param(raw_query: Option<&str>) -> Option<String> {
@@ -282,8 +311,7 @@ fn extract_path_param(raw_query: Option<&str>) -> Option<String> {
 }
 
 async fn download_file_query_handler(
-    dir_path: PathBuf,
-    file_access_options: FileAccessOptions,
+    State(config): State<Arc<ServerConfig>>,
     RawQuery(raw_query): RawQuery,
 ) -> impl IntoResponse {
     let path = match extract_path_param(raw_query.as_deref()) {
@@ -291,15 +319,25 @@ async fn download_file_query_handler(
         None => return StatusCode::BAD_REQUEST.into_response(),
     };
 
+    download_file(&config, path).await
+}
+
+async fn download_file(config: &ServerConfig, path: String) -> axum::response::Response {
+    if !config.includes(&path) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     debug!("download request for path: {:?}", path);
-    let resolved_path =
-        match resolve_syncable_file_path_with_options(&dir_path, &path, file_access_options) {
-            Ok(path) => path,
-            Err(e) => {
-                debug!("download rejected for {:?}: {}", path, e);
-                return StatusCode::NOT_FOUND.into_response();
-            }
-        };
+    let resolved_path = match resolve_syncable_file_path_with_options(
+        &config.root_dir,
+        &path,
+        config.file_access_options(),
+    ) {
+        Ok(path) => path,
+        Err(e) => {
+            debug!("download rejected for {:?}: {}", path, e);
+            return StatusCode::NOT_FOUND.into_response();
+        }
+    };
 
     match tokio::fs::read(&resolved_path).await {
         Ok(data) => {
@@ -313,35 +351,42 @@ async fn download_file_query_handler(
     }
 }
 
+/// The router with the layers every transport serves it with.
+pub(crate) fn with_http_layers(router: Router) -> Router {
+    let cors = CorsLayer::new()
+        .allow_methods([Method::GET])
+        .allow_origin(Any);
+
+    router.layer(cors).layer(TraceLayer::new_for_http())
+}
+
 pub fn build_router(config: ServerConfig) -> Router {
     // Deprecated: retained for older clients that still request /file/<path>.
     // New clients should download through /file-by-path?path=..., and this route
     // will be removed in a future update.
-    let deprecated_file_service = ServeDir::new(config.root_dir.clone());
+    if config.selected_roots.is_empty() {
+        let deprecated_file_service = ServeDir::new(config.root_dir.clone());
+        return sync_router(config).nest_service("/file", deprecated_file_service);
+    }
 
-    let file_access_options = config.file_access_options();
-    let files_dir = config.root_dir.clone();
-    let files_selected_paths = config.selected_roots.clone();
-    let query_dir = config.root_dir;
+    // An unrestricted static service would bypass the selected roots.
+    let legacy = Arc::new(config.clone());
+    sync_router(config).route(
+        "/file/{*path}",
+        get(
+            move |axum::extract::Path(path): axum::extract::Path<String>| async move {
+                download_file(&legacy, path).await
+            },
+        ),
+    )
+}
 
+/// Only LAN needs the legacy static file service.
+pub(crate) fn sync_router(config: ServerConfig) -> Router {
     Router::new()
-        .nest_service("/file", deprecated_file_service)
-        .route(
-            "/file-by-path",
-            get(move |query| {
-                download_file_query_handler(query_dir.clone(), file_access_options, query)
-            }),
-        )
-        .route(
-            "/files",
-            get(move || {
-                list_files_handler(
-                    files_dir.clone(),
-                    files_selected_paths.clone(),
-                    file_access_options,
-                )
-            }),
-        )
+        .route("/file-by-path", get(download_file_query_handler))
+        .route("/files", get(list_files_handler))
+        .with_state(Arc::new(config))
 }
 
 #[cfg(test)]
@@ -362,6 +407,34 @@ mod tests {
         let path = std::env::temp_dir().join(format!("minimoon-sync-server-{prefix}-{unique}"));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[tokio::test]
+    async fn selection_matches_whole_paths_on_listing_and_downloads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Music [2026]");
+        for album in ["Album", "Album Live"] {
+            fs::create_dir_all(root.join(album)).unwrap();
+            fs::write(root.join(album).join("track.mp3"), "hello").unwrap();
+        }
+        let app = build_router(ServerConfig::new(root).with_selected_roots(vec!["Album".into()]));
+        for (uri, status) in [
+            ("/files", 200),
+            ("/file-by-path?path=Album/track.mp3", 200),
+            ("/file-by-path?path=Album%20Live/track.mp3", 404),
+            ("/file/Album/track.mp3", 200),
+            ("/file/Album%20Live/track.mp3", 404),
+        ] {
+            let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), status, "{uri}");
+            if uri == "/files" {
+                let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                let listing = String::from_utf8(body.to_vec()).unwrap();
+                assert!(listing.contains("Album/track.mp3"));
+                assert!(!listing.contains("Album Live"));
+            }
+        }
     }
 
     #[test]
@@ -520,6 +593,28 @@ mod tests {
         assert_eq!(body.as_ref(), b"hello");
         let _ = fs::remove_dir_all(root);
         let _ = fs::remove_dir_all(outside);
+    }
+
+    #[tokio::test]
+    async fn busy_port_reports_failure_without_blocking_usb_startup() {
+        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let server = super::run_server_without_retry(
+            ServerConfig::new(".").with_port(port).with_advertise(false),
+            shutdown_rx,
+            Some(ready_tx),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .expect("busy LAN port should not retry")
+            .unwrap();
+        assert!(ready_rx
+            .await
+            .unwrap()
+            .unwrap_err()
+            .contains(&port.to_string()));
     }
 
     #[tokio::test]

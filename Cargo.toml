@@ -6,7 +6,7 @@ description = "Standalone LAN file sharing server for Minimoon Sync"
 license = "MIT"
 repository = "https://github.com/milesegan/minimoon-sync-server"
 readme = "README.md"
-keywords = ["sync", "music", "lan", "server"]
+keywords = ["sync", "music", "lan", "server", "usb"]
 categories = ["command-line-utilities", "web-programming::http-server"]
 
 [lib]
@@ -32,6 +32,16 @@ tower-http = { version = "0.7.0", features = ["cors", "fs", "trace"] }
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
 uuid = { version = "1.29.2", features = ["v4"] }
+hyper = { version = "1.11.0", features = ["http1", "server"], optional = true }
+hyper-util = { version = "0.1.20", features = ["tokio"], optional = true }
+plist = { version = "1.10.1", default-features = false, optional = true }
+tower-service = { version = "0.3.3", optional = true }
+
+[features]
+default = ["usb"]
+# USB transport over usbmuxd. It only runs when started with `run_usb_transport`
+# (or `--usb` on the CLI).
+usb = ["dep:hyper", "dep:hyper-util", "dep:plist", "dep:tower-service"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
